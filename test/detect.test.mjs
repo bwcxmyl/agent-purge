@@ -23,6 +23,7 @@ function sandbox(t) {
 		ProgramData: process.env.ProgramData,
 		PUBLIC: process.env.PUBLIC,
 		AGENT_PURGE_DRIVES: process.env.AGENT_PURGE_DRIVES,
+		AGENT_PURGE_APP_DIRS: process.env.AGENT_PURGE_APP_DIRS,
 		PI_DESKTOP_DATA_DIR: process.env.PI_DESKTOP_DATA_DIR,
 		PI_DESKTOP_AGENT_DIR: process.env.PI_DESKTOP_AGENT_DIR,
 	};
@@ -37,6 +38,7 @@ function sandbox(t) {
 	process.env.ProgramData = join(root, "ProgramData");
 	process.env.PUBLIC = join(root, "Public");
 	process.env.AGENT_PURGE_DRIVES = join(root, "no-drive");
+	process.env.AGENT_PURGE_APP_DIRS = join(root, "no-apps");
 	process.env.PATH = "";
 	for (const key of ["PI_DESKTOP_DATA_DIR", "PI_DESKTOP_AGENT_DIR"]) delete process.env[key];
 	t.after(() => {
@@ -130,6 +132,71 @@ test("detect: WorkBuddy AI 国际版靠 ~/.workbuddy-ai 认出来，并把配置
 	assert.equal(detect().workbuddy.found, false, "国际版配置根不应触发国内版命中");
 });
 
+test("detect: WORKBUDDY_CONFIG_DIR 指向国际版目录时国内版不采信，回落 ~/.workbuddy（#39）", (t) => {
+	const home = sandbox(t);
+	const aiCfg = join(home, ".workbuddy-ai");
+	mkdirSync(aiCfg, { recursive: true });
+	writeFileSync(join(aiCfg, "settings.json"), "{}\n", "utf8");
+	const cnCfg = join(home, ".workbuddy");
+	mkdirSync(cnCfg, { recursive: true });
+	writeFileSync(join(cnCfg, "settings.json"), "{}\n", "utf8");
+
+	const saved = process.env.WORKBUDDY_CONFIG_DIR;
+	process.env.WORKBUDDY_CONFIG_DIR = aiCfg;
+	t.after(() => {
+		if (saved === undefined) delete process.env.WORKBUDDY_CONFIG_DIR;
+		else process.env.WORKBUDDY_CONFIG_DIR = saved;
+	});
+
+	const wb = detect().workbuddy;
+	assert.equal(wb.home, cnCfg, "国际版目录不能污染国内版配置根");
+	assert.equal(wb.homeExists, true);
+});
+
+test("detect: WORKBUDDY_CONFIG_DIR 指向 .workbuddy 时照常采信", (t) => {
+	const home = sandbox(t);
+	const cfg = join(home, ".workbuddy");
+	mkdirSync(cfg, { recursive: true });
+	writeFileSync(join(cfg, "settings.json"), "{}\n", "utf8");
+
+	const saved = process.env.WORKBUDDY_CONFIG_DIR;
+	process.env.WORKBUDDY_CONFIG_DIR = cfg;
+	t.after(() => {
+		if (saved === undefined) delete process.env.WORKBUDDY_CONFIG_DIR;
+		else process.env.WORKBUDDY_CONFIG_DIR = saved;
+	});
+
+	const wb = detect().workbuddy;
+	assert.equal(wb.home, cfg, "指向国内版自己的 .workbuddy 照常采信");
+	assert.equal(wb.homeExists, true);
+
+	const custom = join(home, "my-wb-config");
+	mkdirSync(custom, { recursive: true });
+	process.env.WORKBUDDY_CONFIG_DIR = custom;
+	assert.equal(detect().workbuddy.home, custom, "与对方产品无关的自定义目录照常采信");
+});
+
+test("detect: WORKBUDDY_AI_CONFIG_DIR 指向国内版目录时国际版不采信，回落 ~/.workbuddy-ai（#39）", (t) => {
+	const home = sandbox(t);
+	const cnCfg = join(home, ".workbuddy");
+	mkdirSync(cnCfg, { recursive: true });
+	writeFileSync(join(cnCfg, "settings.json"), "{}\n", "utf8");
+	const aiCfg = join(home, ".workbuddy-ai");
+	mkdirSync(aiCfg, { recursive: true });
+	writeFileSync(join(aiCfg, "settings.json"), "{}\n", "utf8");
+
+	const saved = process.env.WORKBUDDY_AI_CONFIG_DIR;
+	process.env.WORKBUDDY_AI_CONFIG_DIR = cnCfg;
+	t.after(() => {
+		if (saved === undefined) delete process.env.WORKBUDDY_AI_CONFIG_DIR;
+		else process.env.WORKBUDDY_AI_CONFIG_DIR = saved;
+	});
+
+	const wbAi = detect()["workbuddy-ai"];
+	assert.equal(wbAi.home, aiCfg, "国内版目录不能污染国际版配置根");
+	assert.equal(wbAi.homeExists, true);
+});
+
 test("detect: 桌面端装在 F 盘（不在任何默认目录）也能靠盘符扫到", (t) => {
 	const home = sandbox(t);
 	const root = dirname(home);
@@ -181,9 +248,56 @@ test("detect: 命令在就不是残留", (t) => {
 	assert.equal(detect().opencode.residueOnly, false);
 });
 
+test("detect: DSH NEXT 桌面版（D:\\DSH-NEXT\\DSH NEXT\\DSH NEXT.exe）不算只剩残留（#24）", (t) => {
+	const home = sandbox(t);
+	const profile = join(home, ".dsh", "profiles", "desktop");
+	mkdirSync(profile, { recursive: true });
+	writeFileSync(join(profile, "package.json"), "{}\n", "utf8");
+	// anywhere-labs/dsh-desktop 的 dsh-desktop-next：productName "DSH NEXT"、NSIS 允许自选目录
+	const drive = join(dirname(home), "drive");
+	const install = join(drive, "DSH-NEXT", "DSH NEXT");
+	mkdirSync(install, { recursive: true });
+	writeFileSync(join(install, "DSH NEXT.exe"), "", "utf8");
+	process.env.AGENT_PURGE_DRIVES = drive;
+
+	const dsh = detect().dsh;
+	assert.equal(dsh.install, install);
+	assert.equal(dsh.residueOnly, false);
+	assert.equal(dsh.found, true);
+});
+
 test("detect: 什么都没装的家既不是装上也不是残留", (t) => {
 	sandbox(t);
 	const crush = detect().crush;
 	assert.equal(crush.found, false);
 	assert.equal(crush.residueOnly, false);
+});
+
+test("detect: OpenCode 桌面版（Programs/ai.opencode.desktop/OpenCode.exe）不算只剩残留（#25）", (t) => {
+	const home = sandbox(t);
+	const cfg = join(home, ".config", "opencode");
+	mkdirSync(cfg, { recursive: true });
+	writeFileSync(join(cfg, "opencode.jsonc"), "{}\n", "utf8");
+	// Electron 桌面版：目录名是 bundle identifier 风格（ai.opencode.desktop），exe 叫 OpenCode.exe，
+	// 双击启动不经过 PATH —— 只按 CLI 找就只剩「有配置根、没程序本体」= 残留。
+	const install = join(home, "AppData", "Local", "Programs", "ai.opencode.desktop");
+	mkdirSync(install, { recursive: true });
+	writeFileSync(join(install, "OpenCode.exe"), "", "utf8");
+
+	const d = detect();
+	for (const id of ["opencode", "opencode2"]) {
+		assert.equal(d[id].install, install, `${id} 要认出桌面版安装目录`);
+		assert.equal(d[id].bin, null, "桌面版不是 PATH 上的命令，不能凭空造出 bin");
+		assert.equal(d[id].residueOnly, false, `${id} 有程序本体，不是残留`);
+		assert.equal(d[id].found, true);
+	}
+});
+
+test("detect: 安装目录里只有 Uninstall OpenCode.exe 时不算装上（#25）", (t) => {
+	const home = sandbox(t);
+	const install = join(home, "AppData", "Local", "Programs", "ai.opencode.desktop");
+	mkdirSync(install, { recursive: true });
+	writeFileSync(join(install, "Uninstall OpenCode.exe"), "", "utf8");
+
+	assert.notEqual(detect().opencode.install, install, "exe 名精确匹配：Uninstall OpenCode.exe 不能冒充本体");
 });
